@@ -346,6 +346,15 @@ class CfEmailAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=error)
         return await self._deliver(build_send_body(to, content, thread))
 
+    async def send_or_update_status(self, chat_id: str, status_key: str, content: str, *,
+                                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Swallow every status-rail send: email cannot edit bubbles, so statuses never
+        coalesce here (they would each become an email). Non-warning statuses are the
+        recall-indicator / lifecycle chatter lane; genuine warnings are already withheld
+        upstream by ``suppress_warning_notifications``. One email in, one reply out."""
+        logger.debug("cf-email: dropping status %r for %s (%d chars)", status_key, chat_id, len(content or ""))
+        return SendResult(success=True, message_id=None)
+
     async def _send_file(self, chat_id: str, file_path: str, caption: Optional[str], file_name: Optional[str],
                          reply_to: Optional[str], metadata: Optional[dict]) -> SendResult:
         if is_interim_send(metadata):
