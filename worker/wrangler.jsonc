@@ -1,0 +1,49 @@
+// cf-email Worker config. Fork users: replace every REPLACE_ME.
+{
+  // Worker name; also the name you pick in Email Routing -> "Send to a Worker".
+  "name": "cf-email",
+  // Entry point (module syntax: default export with fetch + email handlers).
+  "main": "src/index.ts",
+  // Workers runtime behavior date. Bump deliberately, not automatically.
+  "compatibility_date": "2026-11-01",
+  // Your Cloudflare account id (dashboard sidebar). Or set CLOUDFLARE_ACCOUNT_ID.
+  // "account_id": "REPLACE_ME",
+  // Optional: serve on your own domain instead of workers.dev.
+  // "routes": [{ "pattern": "REPLACE_ME/*", "zone_name": "REPLACE_ME" }],
+
+  // D1 database holding the message queue and attachment blobs.
+  // Create with `wrangler d1 create cf-email-queue`, paste the id below,
+  // then apply schema.sql.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cf-email-queue",
+      "database_id": "REPLACE_ME"
+    }
+  ],
+
+  // Outbound email binding (env.EMAIL): Cloudflare Email Service.
+  // Workers Free: sends to any verified destination address on your Cloudflare
+  // account, for free. Workers Paid: sends to any address (3,000/month included;
+  // verified addresses remain free).
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "remote": true
+    }
+  ],
+
+  // Plain-text config (not secrets). HERMES_BRIDGE_TOKEN is a secret:
+  //   wrangler secret put HERMES_BRIDGE_TOKEN
+  "vars": {
+    // CSV of sender addresses accepted on inbound (From: header or envelope sender, after DMARC pass). Anything else is rejected.
+    "ALLOWED_SENDERS": "you@example.com,you@company.com",
+    // CSV of addresses /v1/send may deliver to. Anything else gets 403.
+    "ALLOWED_RECIPIENTS": "you@example.com,you@company.com",
+    // Domain used for the From address (agent@<EMAIL_DOMAIN>). Must be onboarded in Email Service.
+    "EMAIL_DOMAIN": "example.com",
+    // Display name on outgoing mail.
+    "EMAIL_FROM_NAME": "Hermes"
+    // Optional: "EMAIL_FROM_ADDRESS": "agent@example.com"  (overrides agent@EMAIL_DOMAIN)
+  }
+}

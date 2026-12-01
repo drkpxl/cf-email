@@ -1,0 +1,36 @@
+name: cf-email
+label: Cloudflare Email
+kind: platform
+version: 0.1.0
+description: >
+  Email for Hermes Agent via a Cloudflare Worker (Cloudflare Email Service).
+  Polls the Worker's HTTPS API outbound-only (no IMAP, no open ports) and
+  replies (with optional attachments) through the Worker. One email in, one reply out: interim progress
+  notices are never sent. Stdlib only.
+author: drkpxl
+requires_env:
+  - name: CF_EMAIL_WORKER_URL
+    description: "Base URL of the deployed cf-email Worker (e.g. https://cf-email.example.workers.dev)"
+    prompt: "Worker URL"
+    password: false
+  - name: CF_EMAIL_BRIDGE_TOKEN
+    description: "Shared bearer token (same value as the Worker's HERMES_BRIDGE_TOKEN secret)"
+    prompt: "Bridge token"
+    password: true
+optional_env:
+  - name: CF_EMAIL_POLL_INTERVAL
+    description: "Seconds between polls (default 15)"
+    prompt: "Poll interval seconds"
+    password: false
+  - name: CF_EMAIL_ALLOWED_USERS
+    description: "Comma-separated sender addresses allowed to talk to the agent (exact match, case-insensitive). Note: address routing is done at the Worker via its own ALLOWED_SENDERS list; this is a second, Hermes-side gate."
+    prompt: "Allowed sender addresses (comma-separated)"
+    password: false
+  - name: CF_EMAIL_ALLOW_ALL_USERS
+    description: "Allow any sender the Worker lets through (default false)"
+    prompt: "Allow all users? (true/false)"
+    password: false
+  - name: CF_EMAIL_HOME_ADDRESS
+    description: "Address for cron / notification delivery"
+    prompt: "Home address (or empty)"
+    password: false
