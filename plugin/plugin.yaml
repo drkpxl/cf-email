@@ -1,7 +1,7 @@
 name: cf-email
 label: Cloudflare Email
 kind: platform
-version: 0.1.2
+version: 0.1.3
 description: >
   Email for Hermes Agent via a Cloudflare Worker (Cloudflare Email Service).
   Polls the Worker's HTTPS API outbound-only (no IMAP, no open ports) and

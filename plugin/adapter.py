@@ -8,7 +8,7 @@ Policy: one email in, one reply out — plain progress sends flagged ``_interim_
 approval and clarify prompts are delivered as their own email (review 162629 point 2).
 """
 
-_VERSION = "0.1.2"
+_VERSION = "0.1.3"
 
 import asyncio
 import base64
@@ -75,12 +75,17 @@ def reply_subject(original: str) -> str:
 
 
 def build_send_body(to: str, content: str, thread: Optional[dict]) -> dict:
-    """Build the POST /v1/send body per CONTRACT.md from the thread metadata of the inbound email."""
+    """Build the POST /v1/send body per CONTRACT.md from the thread metadata of the inbound email.
+
+    ``content`` is agent markdown: it ships as TWO parts like every mail client sends —
+    ``text`` (flattened plain text) and ``html`` (rendered), so Outlook/Apple Mail show
+    rich text while anything that reads the plain part still gets clean prose."""
     thread = thread or {}
     body: Dict[str, Any] = {
         "to": to,
         "subject": reply_subject(thread["subject"]) if "subject" in thread else "Message from Hermes",
-        "text": content,
+        "text": _plain_text(content),
+        "html": _md_to_html(content),
     }  # no "messageId": Cloudflare Email Service rejects custom Message-ID (E_HEADER_NOT_ALLOWED) and assigns its own
     parent = thread.get("messageId") or ""
     if parent:
@@ -525,10 +530,11 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
 
 
 _PLATFORM_HINT = (
-    "You are replying by email. Your single final answer becomes one PLAIN-TEXT email reply; "
-    "intermediate progress is never delivered. Write plain prose only: no markdown at all. "
-    "No asterisks (never ** for emphasis), no backticks, no # headers, no tables, no HTML. "
-    "For lists use a simple '- ' dash per line; use short paragraphs separated by blank lines."
+    "You are replying by email. Your single final answer is sent as rich HTML email (and\n"
+    "a plain-text copy) in ONE message; intermediate progress is never delivered. Markdown\n"
+    "renders properly: **bold**, ## headers, - bullet lists, `inline code`, ``` fenced\n"
+    "command blocks, and [text](https://...) links. Keep it clean simple markdown; never\n"
+    "raw HTML."
 )
 
 
@@ -546,29 +552,123 @@ _MD_INLINE = (
 
 
 def _plain_text(content: str) -> str:
-    """Flatten agent markdown to plain text before it ships as an email.
+    """Flatten agent markdown to plain text for the ``text`` part.
 
     Fenced code blocks are stashed first (approval prompts embed commands that must
     stay byte-exact), then inline `` `code` `` / ``**bold**`` / ``*italic*`` markers
     are stripped, links become "text (url)", headers/blockquotes/hr collapse, and
     ``* or - bullets`` normalize to dashes."""
     s = str(content or "")
-    fences: List[str] = []
+    fences: list = []
 
-    def stash(m: "re.Match[str]") -> str:
+    def stash(m):
         fences.append(m.group(1))
-        return f"\x00{len(fences) - 1}\x00"
+        return "\x00%d\x00" % (len(fences) - 1)
 
     s = _MD_FENCE.sub(stash, s)
     for pat, rep in _MD_INLINE:
         s = pat.sub(rep, s)
 
-    def unstash(m: "re.Match[str]") -> str:
+    def unstash(m):
         return "\n" + fences[int(m.group(1))] + "\n"
 
     if fences:
-        s = re.sub(r"\x00(\d+)\x00", unstash, s)
+        s = re.sub(chr(0) + r"(\d+)" + chr(0), unstash, s)
     return s.strip()
+
+
+_MD_BLOCK_FENCE = re.compile(r"(?s)```([^\n]*)\n?(.*?)```")
+
+
+def _md_to_html(md: str) -> str:
+    """Render agent markdown to simple semantic HTML for the ``html`` part.
+
+    Minimal stdlib renderer: fences -> <pre>, # headers -> <h3>, -/* bullets -> <ul>,
+    > quotes -> <blockquote>, other lines -> <p>; inline **bold**/*italic*/`code`
+    and [text](https url). Everything is entity-escaped before conversion, so agent
+    output can never inject HTML."""
+    import html as _html
+
+    def esc(s: str) -> str:
+        return _html.escape(s, quote=False)
+
+    def inline(s: str) -> str:
+        s = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"<em>\1</em>", s)
+        s = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", s)
+        s = re.sub(
+            r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)",
+            lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', s)
+        return s
+
+    def render_fence(m: "re.Match[str]") -> str:
+        return f"<pre>{esc(m.group(2).strip())}</pre>"
+
+    fences: List[str] = []
+
+    def stash(m: "re.Match[str]") -> str:
+        fences.append(render_fence(m))
+        return f"\x00hf{len(fences) - 1}\x00"
+
+    s = _MD_BLOCK_FENCE.sub(stash, str(md or ""))
+    lines = [l.rstrip() for l in s.splitlines()]
+    out: List[str] = []
+    para: List[str] = []
+    list_open = False
+
+    def flush_para() -> None:
+        nonlocal list_open
+        if para:
+            out.append("<p>" + "<br>".join(inline(esc(p)) for p in para) + "</p>")
+            para.clear()
+        if list_open:
+            out.append("</ul>")
+            list_open = False
+
+    for line in lines:
+        m_hf = re.match(r"^\x00hf(\d+)\x00$", line)
+        if m_hf:
+            flush_para()
+            out.append(fences[int(m_hf.group(1))])
+            continue
+        if not line.strip():
+            flush_para()
+            continue
+        m = re.match(r"^#{1,6}[ \t]+(.*)$", line)
+        if m:
+            flush_para()
+            out.append(f"<h3>{inline(esc(m.group(1).strip()))}</h3>")
+            continue
+        if re.match(r"^[ \t]*(-{3,}|\*{3,})[ \t]*$", line):
+            flush_para()
+            out.append("<hr>")
+            continue
+        m = re.match(r"^[ \t]*[-*][ \t]+(.*)$", line)
+        if m:
+            if para:
+                flush_para()
+            if not list_open:
+                out.append("<ul>")
+                list_open = True
+            out.append(f"<li>{inline(esc(m.group(1)))}</li>")
+            continue
+        m_num = re.match(r"^[ \t]*\d+[.)][ \t]+(.*)$", line)
+        if m_num:
+            if para:
+                flush_para()
+            if not list_open:
+                out.append("<ul>")
+                list_open = True
+            out.append(f"<li>{inline(esc(m_num.group(1)))}</li>")
+            continue
+        if re.match(r"^[ \t]*>", line):
+            flush_para()
+            quoted = line.lstrip(" \t>").strip()
+            out.append(f"<blockquote>{inline(esc(quoted))}</blockquote>")
+            continue
+        para.append(line)
+    flush_para()
+    return "\n".join(p for p in out if p).strip() or "<p></p>"
 
 
 def register(ctx):
