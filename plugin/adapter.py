@@ -8,7 +8,7 @@ Policy: one email in, one reply out — plain progress sends flagged ``_interim_
 approval and clarify prompts are delivered as their own email (review 162629 point 2).
 """
 
-_VERSION = "0.1.1"
+_VERSION = "0.1.2"
 
 import asyncio
 import base64
@@ -407,7 +407,7 @@ class CfEmailAdapter(BasePlatformAdapter):
         to, thread, error = self._prepare(chat_id, reply_to)
         if error:
             return SendResult(success=False, error=error)
-        return await self._deliver(build_send_body(to, content, thread))
+        return await self._deliver(build_send_body(to, _plain_text(content), thread))
 
     async def send_or_update_status(self, chat_id: str, status_key: str, content: str, *,
                                     metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -429,7 +429,7 @@ class CfEmailAdapter(BasePlatformAdapter):
             att = await asyncio.to_thread(encode_attachment, file_path, file_name)
         except (OSError, ValueError) as e:
             return SendResult(success=False, error=f"cannot attach {file_path!r}: {e}")
-        body = build_send_body(to, (caption or "").strip() or f"Attached: {att['filename']}", thread)
+        body = build_send_body(to, _plain_text((caption or "").strip()) or f"Attached: {att['filename']}", thread)
         body["attachments"] = [att]
         return await self._deliver(body)
 
@@ -525,10 +525,50 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
 
 
 _PLATFORM_HINT = (
-    "You are replying by email. Your single final answer becomes one plain-text email reply; "
-    "intermediate progress is never delivered. Do not use markdown. Be complete but concise, "
-    "and write it as a self-contained message."
+    "You are replying by email. Your single final answer becomes one PLAIN-TEXT email reply; "
+    "intermediate progress is never delivered. Write plain prose only: no markdown at all. "
+    "No asterisks (never ** for emphasis), no backticks, no # headers, no tables, no HTML. "
+    "For lists use a simple '- ' dash per line; use short paragraphs separated by blank lines."
 )
+
+
+_MD_FENCE = re.compile(r"(?s)```[^\n]*\n?(.*?)```")
+_MD_INLINE = (
+    (re.compile(r"(?s)`([^`\n]+)`"), r"\1"),
+    (re.compile(r"\*\*([^*\n]+)\*\*"), r"\1"),
+    (re.compile(r"(?<!\w)\*([^*\n]+)\*(?!\w)"), r"\1"),
+    (re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)"), r"\1 (\2)"),
+    (re.compile(r"(?m)^#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$"), r"\1"),
+    (re.compile(r"(?m)^([ \t]*)[-*][ \t]+"), r"\1- "),
+    (re.compile(r"(?m)^[ \t]*>[ \t]?"), ""),
+    (re.compile(r"(?m)^[ \t]*(-{3,}|\*{3,})[ \t]*$"), ""),
+)
+
+
+def _plain_text(content: str) -> str:
+    """Flatten agent markdown to plain text before it ships as an email.
+
+    Fenced code blocks are stashed first (approval prompts embed commands that must
+    stay byte-exact), then inline `` `code` `` / ``**bold**`` / ``*italic*`` markers
+    are stripped, links become "text (url)", headers/blockquotes/hr collapse, and
+    ``* or - bullets`` normalize to dashes."""
+    s = str(content or "")
+    fences: List[str] = []
+
+    def stash(m: "re.Match[str]") -> str:
+        fences.append(m.group(1))
+        return f"\x00{len(fences) - 1}\x00"
+
+    s = _MD_FENCE.sub(stash, s)
+    for pat, rep in _MD_INLINE:
+        s = pat.sub(rep, s)
+
+    def unstash(m: "re.Match[str]") -> str:
+        return "\n" + fences[int(m.group(1))] + "\n"
+
+    if fences:
+        s = re.sub(r"\x00(\d+)\x00", unstash, s)
+    return s.strip()
 
 
 def register(ctx):
