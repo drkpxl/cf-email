@@ -1,12 +1,13 @@
 name: cf-email
 label: Cloudflare Email
 kind: platform
-version: 0.1.0
+version: 0.1.1
 description: >
   Email for Hermes Agent via a Cloudflare Worker (Cloudflare Email Service).
   Polls the Worker's HTTPS API outbound-only (no IMAP, no open ports) and
   replies (with optional attachments) through the Worker. One email in, one reply out: interim progress
-  notices are never sent. Stdlib only.
+  notices are never sent, while approval and clarify prompts are delivered as their own email.
+  Stdlib only.
 author: drkpxl
 requires_env:
   - name: CF_EMAIL_WORKER_URL

@@ -23,6 +23,7 @@ Gives your Hermes agent an email address backed by a Cloudflare Worker (Cloudfla
 3. Set in `~/.hermes/.env`:
    - `CF_EMAIL_WORKER_URL=https://<your-worker>.workers.dev`
    - `CF_EMAIL_BRIDGE_TOKEN=<same token as the Worker>`
-   - `CF_EMAIL_ALLOWED_USERS=you@example.com,other@example.com` (exact match; or `CF_EMAIL_ALLOW_ALL_USERS=true`)
+   - `CF_EMAIL_ALLOWED_USERS=you@example.com,other@example.com` (exact match)
+   - `CF_EMAIL_ALLOW_ALL_USERS=true` lets every sender the Worker accepted reach the agent. Intended for a Worker whose `ALLOWED_SENDERS` you keep strict; setting it with a loose Worker allowlist opens the agent to any sender that passes DMARC. Prefer the explicit list.
    - optional: `CF_EMAIL_POLL_INTERVAL=15`, `CF_EMAIL_HOME_ADDRESS=you@example.com`
 4. Restart the Hermes gateway. Route senders to profiles with `gateway.profile_routes` if desired (see the top-level README).

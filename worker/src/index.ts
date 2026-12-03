@@ -115,11 +115,19 @@ async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<
       return;
     }
 
-    // dmarc=pass aligns the From: header domain, while corporate relays/SRS can
-    // rewrite the SMTP envelope sender. Accept if either address is allowed.
+    // DMARC vouches only for the From: header domain, so the allowlist gate is the
+    // DMARC-aligned header From alone; a matching envelope sender proves nothing
+    // (the envelope MAIL FROM of a forged message is trivially set). Per the docs,
+    // the FIRST authentication-results header is Cloudflare's own (the Worker is
+    // invoked directly; sender-supplied ones below are not trusted).
     const headerFrom = parsed.from?.address?.trim().toLowerCase() ?? "";
+    if (!headerFrom) {
+      console.warn(`reject: missing From header from=${envelopeFrom}`);
+      message.setReject("Rejected: missing From address");
+      return;
+    }
     const allowed = csv(env.ALLOWED_SENDERS);
-    if (!(headerFrom && allowed.includes(headerFrom)) && !allowed.includes(envelopeFrom)) {
+    if (!allowed.includes(headerFrom)) {
       console.warn(`reject: sender not allowed header=${headerFrom} envelope=${envelopeFrom}`);
       message.setReject("Rejected: sender not allowed");
       return;
@@ -149,7 +157,7 @@ async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       ).bind(
         id,
-        headerFrom || envelopeFrom,
+        headerFrom,
         parsed.from?.name ?? "",
         message.to.trim().toLowerCase(),
         parsed.subject ?? "",

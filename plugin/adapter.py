@@ -4,8 +4,11 @@ Polls a Cloudflare Worker for inbound email and replies via POST /v1/send. The W
 Service) generates the outbound Message-ID and returns it as ``{"messageId": ...}``; the plugin never sets one.
 Env (read through the scoped-secret API only): CF_EMAIL_WORKER_URL, CF_EMAIL_BRIDGE_TOKEN,
 CF_EMAIL_POLL_INTERVAL (15), CF_EMAIL_ALLOWED_USERS (CSV), CF_EMAIL_ALLOW_ALL_USERS, CF_EMAIL_HOME_ADDRESS.
-Policy: one email in, one reply out — ``send()`` drops anything flagged ``_interim_send``.
+Policy: one email in, one reply out — plain progress sends flagged ``_interim_send`` are dropped, but
+approval and clarify prompts are delivered as their own email (review 162629 point 2).
 """
+
+_VERSION = "0.1.1"
 
 import asyncio
 import base64
@@ -101,23 +104,68 @@ def encode_attachment(path: str, filename: Optional[str] = None) -> dict:
 
 
 def _strip_html(html: str) -> str:
-    text = re.sub(r"(?is)<(script|style).*?</\1>", "", html or "")
-    text = re.sub(r"(?i)<br\s*/?>|</p>", "\n", text)
-    return re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", "", text)).strip()
+    """html -> plain text. Uses the stdlib parser, not regex: a quadratic `<script`
+    strip on a large hostile HTML file blocked the gateway event loop (review
+    162629). Runs under ``asyncio.to_thread`` from the caller."""
+    from html.parser import HTMLParser
+
+    class _Text(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self._skip = 0
+            self.parts: List[str] = []
+
+        def handle_starttag(self, tag: str, attrs) -> None:  # noqa: ANN001
+            if tag in ("script", "style"):
+                self._skip += 1
+            elif tag in ("br", "p", "div", "tr", "li") and self.parts:
+                self.parts.append("\n")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in ("script", "style") and self._skip:
+                self._skip -= 1
+
+        def handle_data(self, data: str) -> None:
+            if not self._skip and data:
+                self.parts.append(data)
+
+    p = _Text()
+    try:
+        p.feed(html or "")
+        p.close()
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", html or "").strip()
+    return re.sub(r"[ \t]+", " ", "".join(p.parts)).strip()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: Python's default handler copies ``Authorization`` onto the
+    redirected request, which would send the bridge token to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _http_request(method: str, url: str, token: str, payload: Optional[dict] = None,
                   timeout: float = _HTTP_TIMEOUT) -> tuple:
-    """Blocking HTTP call -> (status, raw_bytes). Raises on network errors; HTTP errors return their status."""
+    """Blocking HTTP call -> (status, raw_bytes). Raises on network errors; HTTP errors return their status.
+
+    The URL must be https and redirects are refused, so the bearer token never leaves
+    the configured Worker host (review 162629 point 1)."""
+    if not url.lower().startswith("https://"):
+        raise ValueError(f"refusing to send the bearer token over non-https {url!r}")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Accept", "application/json")
-    req.add_header("User-Agent", "cf-email-hermes-plugin/0.1")
+    req.add_header("User-Agent", f"cf-email-hermes-plugin/{_VERSION}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -125,6 +173,17 @@ def _http_request(method: str, url: str, token: str, payload: Optional[dict] = N
 
 def _config_value(extra: dict, env: str, key: str, default: Any = "") -> Any:
     return _get_scoped_secret(env) or extra.get(key, default)
+
+
+def _is_prompt_send(metadata: Optional[dict]) -> bool:
+    """True when an interim send is a user-facing PROMPT (exec approval, slash confirm,
+    clarify) that must reach the user as its own email: the gateway marks approvals
+    with ``is_approval_prompt: True`` and routes clarifies with their own metadata.
+    Only plain progress notices stay dropped (review 162629 point 2)."""
+    if not metadata:
+        return False
+    return bool(metadata.get("is_approval_prompt")) or any(
+        str(k).lower().startswith("clarify") for k in metadata)
 
 
 async def _post_send_with_retries(worker_url: str, token: str, body: dict) -> tuple:
@@ -189,6 +248,10 @@ class CfEmailAdapter(BasePlatformAdapter):
         if not self.worker_url or not self.token:
             logger.error("cf-email: CF_EMAIL_WORKER_URL and CF_EMAIL_BRIDGE_TOKEN must be set")
             self._set_fatal_error("config_missing", "CF_EMAIL_WORKER_URL and CF_EMAIL_BRIDGE_TOKEN must be set", retryable=False)
+            return False
+        if not self.worker_url.lower().startswith("https://"):
+            logger.error("cf-email: CF_EMAIL_WORKER_URL must be https (the bridge token would be sent in cleartext over %s)", self.worker_url)
+            self._set_fatal_error("config_bad_scheme", "CF_EMAIL_WORKER_URL must be https", retryable=False)
             return False
         if not self.allowed_users and not self.allow_all:
             logger.warning("cf-email: CF_EMAIL_ALLOWED_USERS is empty and CF_EMAIL_ALLOW_ALL_USERS is not set — "
@@ -297,7 +360,7 @@ class CfEmailAdapter(BasePlatformAdapter):
             names.append(fname)
             consumed.append(aid)
 
-        body = (msg.get("text") or "").strip() or _strip_html(msg.get("html") or "")
+        body = (msg.get("text") or "").strip() or (await asyncio.to_thread(_strip_html, msg.get("html") or ""))
         subject = thread["subject"]
         text = f"[Subject: {subject}]\n\n{body}" if subject and not re.match(r"(?i)^re:", subject) else body
         if notes:
@@ -337,7 +400,7 @@ class CfEmailAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        if is_interim_send(metadata):
+        if is_interim_send(metadata) and not _is_prompt_send(metadata):
             return SendResult(success=True, message_id=None)  # dropped by policy: never email progress notices
         if not content or not content.strip():
             return SendResult(success=False, error="empty message")
@@ -357,7 +420,7 @@ class CfEmailAdapter(BasePlatformAdapter):
 
     async def _send_file(self, chat_id: str, file_path: str, caption: Optional[str], file_name: Optional[str],
                          reply_to: Optional[str], metadata: Optional[dict]) -> SendResult:
-        if is_interim_send(metadata):
+        if is_interim_send(metadata) and not _is_prompt_send(metadata):
             return SendResult(success=True, message_id=None)
         to, thread, error = self._prepare(chat_id, reply_to)
         if error:
@@ -432,6 +495,9 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     token = str(_config_value(extra, "CF_EMAIL_BRIDGE_TOKEN", "bridge_token") or "").strip()
     if not url or not token:
         return _send_error("cf-email: CF_EMAIL_WORKER_URL and CF_EMAIL_BRIDGE_TOKEN must be configured",
+                           nothing_sent=True)
+    if not url.lower().startswith("https://"):
+        return _send_error(f"cf-email: refusing to send the bearer token over non-https {url!r}",
                            nothing_sent=True)
     home = _get_scoped_secret("CF_EMAIL_HOME_ADDRESS") or extra.get("home_address") or ""
     if not home:
