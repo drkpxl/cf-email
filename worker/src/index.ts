@@ -5,6 +5,8 @@ import type { Email as ParsedEmail } from "postal-mime";
 interface Env {
   DB: D1Database;
   EMAIL: SendEmail;
+  /** Attachment bytes live here; D1 caps any value at 2,000,000 bytes. */
+  ATTACHMENTS: R2Bucket;
   HERMES_BRIDGE_TOKEN: string;
   ALLOWED_SENDERS: string;
   ALLOWED_RECIPIENTS: string;
@@ -13,8 +15,14 @@ interface Env {
   EMAIL_FROM_ADDRESS?: string;
 }
 
-const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // D1 per-value limit used by this worker
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// Email Service and Email Routing both cap a message at 25 MiB including attachments,
+// so no single attachment can exceed it. Bytes go to R2, not D1 (2,000,000-byte values).
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Picked up (acked) mail: Hermes already holds a copy, keep it briefly for debugging. */
+const ACKED_RETENTION_MS = 3 * DAY_MS;
+/** Never picked up: the plugin was down or misconfigured; give it a month, then drop it. */
+const UNACKED_RETENTION_MS = 30 * DAY_MS;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 50;
 
@@ -170,6 +178,7 @@ async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<
       ),
     ];
 
+    const stored: string[] = [];
     for (const att of parsed.attachments) {
       let data: Uint8Array;
       if (typeof att.content === "string") data = new TextEncoder().encode(att.content);
@@ -183,25 +192,26 @@ async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<
         data = data.slice(0, MAX_ATTACHMENT_BYTES);
         truncated = 1;
       }
+      const attId = newId("att");
+      const mime = att.mimeType || "application/octet-stream";
+      await env.ATTACHMENTS.put(attId, data, { httpMetadata: { contentType: mime } });
+      stored.push(attId);
       stmts.push(
         env.DB.prepare(
           `INSERT INTO attachments
              (id, message_id, filename, mime_type, size, truncated, data, received_at, acked)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-        ).bind(
-          newId("att"),
-          id,
-          att.filename ?? "attachment",
-          att.mimeType || "application/octet-stream",
-          data.byteLength,
-          truncated,
-          data,
-          receivedAt,
-        ),
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0)`,
+        ).bind(attId, id, att.filename ?? "attachment", mime, data.byteLength, truncated, receivedAt),
       );
     }
 
-    await env.DB.batch(stmts);
+    try {
+      await env.DB.batch(stmts);
+    } catch (e) {
+      // Do not leave orphaned blobs behind if the rows never landed.
+      if (stored.length) await env.ATTACHMENTS.delete(stored).catch(() => undefined);
+      throw e;
+    }
     console.log(`stored ${id} from=${headerFrom || envelopeFrom} attachments=${parsed.attachments.length}`);
   } catch (e) {
     // Never crash the email handler; a temporary failure lets the sender retry.
@@ -237,16 +247,6 @@ async function listEmails(url: URL, env: Env): Promise<Response> {
   const raw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
   const limit = Number.isFinite(raw) ? Math.min(Math.max(raw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
 
-  // Opportunistic retention cleanup.
-  const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
-  try {
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM attachments WHERE received_at < ?").bind(cutoff),
-      env.DB.prepare("DELETE FROM messages WHERE received_at < ?").bind(cutoff),
-    ]);
-  } catch (e) {
-    console.error("retention cleanup failed", e instanceof Error ? e.message : String(e));
-  }
 
   const msgs = await env.DB.prepare(
     "SELECT id, from_addr, from_name, to_addr, subject, text_body, html_body, message_id, in_reply_to, refs, received_at " +
@@ -291,6 +291,19 @@ async function listEmails(url: URL, env: Env): Promise<Response> {
 }
 
 async function getAttachment(id: string, env: Env): Promise<Response> {
+  const meta = await env.DB.prepare("SELECT mime_type FROM attachments WHERE id = ? AND acked = 0")
+    .bind(id)
+    .first<{ mime_type: string }>();
+  if (meta) {
+    const obj = await env.ATTACHMENTS.get(id);
+    if (obj) {
+      return new Response(obj.body, {
+        status: 200,
+        headers: { "Content-Type": meta.mime_type, "Content-Length": String(obj.size) },
+      });
+    }
+  }
+  // Rows written before attachments moved to R2 kept their bytes in D1.
   const row = await env.DB.prepare(
     "SELECT filename, mime_type, data FROM attachments WHERE id = ? AND data IS NOT NULL",
   )
@@ -336,6 +349,10 @@ async function ack(request: Request, env: Env): Promise<Response> {
     const results = await env.DB.batch(stmts);
     for (const r of results) acked += r.meta.changes ?? 0;
   }
+  // Hermes holds its own copy once it acks an attachment; drop the blob now.
+  const attIds = unique.filter((i) => i.startsWith("att_"));
+  if (attIds.length) await env.ATTACHMENTS.delete(attIds).catch((e) =>
+    console.error("r2 delete on ack failed", e instanceof Error ? e.message : String(e)));
   return json({ acked });
 }
 
@@ -426,6 +443,39 @@ async function send(request: Request, env: Env): Promise<Response> {
   }
 }
 
+// ---------- retention ----------
+
+/**
+ * Picked-up mail goes after 3 days, never-picked-up mail after 30. Runs on the
+ * daily cron trigger. Attachment blobs are removed from R2 alongside their rows.
+ */
+async function purge(env: Env): Promise<void> {
+  const now = Date.now();
+  const ackedCutoff = new Date(now - ACKED_RETENTION_MS).toISOString();
+  const staleCutoff = new Date(now - UNACKED_RETENTION_MS).toISOString();
+  const doomedSql =
+    "SELECT id FROM messages WHERE (acked = 1 AND received_at < ?1) OR received_at < ?2";
+  const atts = await env.DB.prepare(
+    `SELECT id FROM attachments WHERE message_id IN (${doomedSql}) OR received_at < ?2`,
+  )
+    .bind(ackedCutoff, staleCutoff)
+    .all<{ id: string }>();
+  const attIds = atts.results.map((r) => r.id);
+  for (let i = 0; i < attIds.length; i += 1000) {
+    await env.ATTACHMENTS.delete(attIds.slice(i, i + 1000));
+  }
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM attachments WHERE message_id IN (${doomedSql}) OR received_at < ?2`,
+    ).bind(ackedCutoff, staleCutoff),
+    env.DB.prepare(
+      "DELETE FROM messages WHERE (acked = 1 AND received_at < ?1) OR received_at < ?2",
+    ).bind(ackedCutoff, staleCutoff),
+  ]);
+  const gone = res.map((r) => r.meta.changes ?? 0);
+  if (gone[0] || gone[1]) console.log(`purge: attachments=${gone[0]} messages=${gone[1]}`);
+}
+
 // ---------- entry points ----------
 
 export default {
@@ -454,5 +504,9 @@ export default {
 
   async email(message: ForwardableEmailMessage, env: Env, _ctx: ExecutionContext): Promise<void> {
     await handleEmail(message, env);
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await purge(env);
   },
 } satisfies ExportedHandler<Env>;

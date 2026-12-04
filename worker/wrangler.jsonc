@@ -26,6 +26,14 @@
   // Workers Free: sends to any verified destination address on your Cloudflare
   // account, for free. Workers Paid: sends to any address (3,000/month included;
   // verified addresses remain free).
+  // Attachment bytes (D1 caps a value at 2 MB). Create with
+  // `wrangler r2 bucket create cf-email-attachments`.
+  "r2_buckets": [
+    { "binding": "ATTACHMENTS", "bucket_name": "cf-email-attachments" }
+  ],
+  // Daily retention: picked-up mail is deleted after 3 days, never-picked-up after 30.
+  "triggers": { "crons": ["17 9 * * *"] },
+
   "send_email": [
     {
       "name": "EMAIL",

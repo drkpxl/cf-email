@@ -39,7 +39,7 @@ Give your Hermes Agent an email address on your own Cloudflare domain. cf-email 
 | Transport and storage | Behavior |
 | --- | --- |
 | Outbound-only polling, works behind NAT | Threaded replies (In-Reply-To / References) |
-| D1 queue with 7 day retention | Attachments both ways: inbound staged as files, outbound sent as email attachments |
+| D1 queue + R2 attachments, auto-purged (3 days after pickup, 30 if never picked up) | Attachments both ways: inbound staged as files, outbound sent as email attachments |
 | DMARC and sender allowlist enforced at the Worker | `display_tier=minimal`: no progress or interim emails |
 | Stdlib-only Python plugin | Catalog-ready (`hermes plugins validate` is clean) |
 | MIT licensed | Per-sender profile routing via Hermes config |
@@ -94,7 +94,7 @@ Details are in [plugin/README.md](plugin/README.md).
 - DMARC is required. A message without `dmarc=pass` in the top-level `Authentication-Results` header is rejected.
 - The sender allowlist (`ALLOWED_SENDERS`) is enforced in the Worker before anything is stored. Rejected mail is never written to D1. This is fail-closed.
 - Outbound replies are restricted to `ALLOWED_RECIPIENTS`.
-- Retention is 7 days from receipt, regardless of ack state.
+- Retention: delivered mail is deleted 3 days after arrival, undelivered mail after 30 days, on a daily schedule.
 - Message bodies and attachments live only in your D1 database, and on the Hermes host once the plugin stages them for a session. Nothing is sent to any third-party service other than Cloudflare.
 
 ## Why not IMAP
