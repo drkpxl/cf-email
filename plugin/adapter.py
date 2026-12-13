@@ -8,7 +8,7 @@ Policy: one email in, one reply out — plain progress sends flagged ``_interim_
 approval and clarify prompts are delivered as their own email (review 162629 point 2).
 """
 
-_VERSION = "0.1.3"
+_VERSION = "0.1.4"
 
 import asyncio
 import base64
@@ -412,7 +412,7 @@ class CfEmailAdapter(BasePlatformAdapter):
         to, thread, error = self._prepare(chat_id, reply_to)
         if error:
             return SendResult(success=False, error=error)
-        return await self._deliver(build_send_body(to, _plain_text(content), thread))
+        return await self._deliver(build_send_body(to, content, thread))
 
     async def send_or_update_status(self, chat_id: str, status_key: str, content: str, *,
                                     metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -434,7 +434,7 @@ class CfEmailAdapter(BasePlatformAdapter):
             att = await asyncio.to_thread(encode_attachment, file_path, file_name)
         except (OSError, ValueError) as e:
             return SendResult(success=False, error=f"cannot attach {file_path!r}: {e}")
-        body = build_send_body(to, _plain_text((caption or "").strip()) or f"Attached: {att['filename']}", thread)
+        body = build_send_body(to, (caption or "").strip() or f"Attached: {att['filename']}", thread)
         body["attachments"] = [att]
         return await self._deliver(body)
 
@@ -538,12 +538,14 @@ _PLATFORM_HINT = (
 )
 
 
+# Bounded so a long run of unclosed "[" cannot go quadratic (review 162629, round 2).
+_MD_LINK = re.compile(r"\[([^\[\]\n]{1,500})\]\((https?://[^)\s\"'<>]{1,2000})\)")
 _MD_FENCE = re.compile(r"(?s)```[^\n]*\n?(.*?)```")
 _MD_INLINE = (
     (re.compile(r"(?s)`([^`\n]+)`"), r"\1"),
     (re.compile(r"\*\*([^*\n]+)\*\*"), r"\1"),
     (re.compile(r"(?<!\w)\*([^*\n]+)\*(?!\w)"), r"\1"),
-    (re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)"), r"\1 (\2)"),
+    (_MD_LINK, r"\1 (\2)"),
     (re.compile(r"(?m)^#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$"), r"\1"),
     (re.compile(r"(?m)^([ \t]*)[-*][ \t]+"), r"\1- "),
     (re.compile(r"(?m)^[ \t]*>[ \t]?"), ""),
@@ -596,9 +598,8 @@ def _md_to_html(md: str) -> str:
         s = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", s)
         s = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"<em>\1</em>", s)
         s = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", s)
-        s = re.sub(
-            r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)",
-            lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', s)
+        s = _MD_LINK.sub(
+            lambda m: f'<a href="{_html.escape(_html.unescape(m.group(2)), quote=True)}">{m.group(1)}</a>', s)
         return s
 
     def render_fence(m: "re.Match[str]") -> str:
